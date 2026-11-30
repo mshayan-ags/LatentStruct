@@ -1,122 +1,167 @@
-import json, os, re
-from collections import Counter
+#!/usr/bin/env python
+"""
+sanity_check_dataset.py - CLIP-based caption quality report (report only).
+
+Adapted per AGENTS.md (Section 4.4). The previous version expected an older
+schema with REQUIRED_FIELDS (brand / objective / audience / theme), crashed on
+captions longer than 77 tokens, and wrote cleaned files into the training data.
+
+This version:
+
+  * Accepts the trainer's caption format: a JSON list of
+    {"file_name", "caption"} (or the older wrapper {"samples": [...]}).
+    The old brand / objective / audience / theme fields are gone.
+  * Calls ``clip.tokenize(..., truncate=True)`` so captions > 77 tokens are
+    truncated for scoring instead of raising. Their real BPE-token length is
+    still counted and reported separately.
+  * Runs as a report only: ``--dry-run`` prints everything and writes nothing,
+    so it can never overwrite the training captions file.
+  * Writes a hand-reviewable weak_captions.txt (only without --dry-run).
+
+Usage
+-----
+  python utils/sanity_check_dataset.py --json ./data/captions_new_v2.json --image-dir ./data/images_new
+  python utils/sanity_check_dataset.py --dry-run --threshold 0.3
+
+Requires: clip, torch, pillow, tqdm (dataset helpers, see AGENTS.md install).
+"""
+import argparse
+import json
+import os
+
+import torch
 from PIL import Image
 from tqdm import tqdm
 
-import torch
-import clip
-from torchvision import transforms
 
-# CONFIG
-JSON_PATH = "captions_v2.json"
-IMAGE_DIR = "path/to/images"
-CONDITION_DIR = "path/to/conditions"  # if using ControlNet
-SAVE_CLEANED = True
-SAVE_WEAK_CAPTIONS = True
-CLIP_SCORE_THRESHOLD = 0.25  # adjust as needed
+def load_clip():
+    try:
+        import clip
+    except ImportError as e:
+        raise SystemExit(
+            "clip is required to run this scorer (pip install clip). "
+            "It is an optional dataset helper - the trainer does not need it."
+        ) from e
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Loading CLIP ViT-B/32 on {device}...")
+    model, preprocess = clip.load("ViT-B/32", device=device)
+    return clip, model, preprocess, device
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
-clip_model, preprocess = clip.load("ViT-B/32", device=device)
 
-REQUIRED_FIELDS = ["brand", "caption", "objective", "audience", "theme"]
+def load_samples(path):
+    """Accept list or wrapper dict, mirroring the trainer's loader."""
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and "samples" in data:
+        data = data["samples"]
+    if isinstance(data, list):
+        return [s for s in data if isinstance(s, dict)]
+    if isinstance(data, dict):  # older dict keyed by file_name
+        return [{"file_name": k, "caption": v.get("caption", "")}
+                for k, v in data.items()]
+    raise ValueError(f"{path}: unexpected JSON shape ({type(data).__name__})")
 
-def is_caption_valid(caption: str) -> bool:
-    return len(caption.strip()) > 10 and not re.match(r"^\s*$", caption)
 
-def compute_clip_score(image_path: str, caption: str) -> float:
+def count_bpe_tokens(clip, caption):
+    """Real BPE token count (before any truncation); word count as fallback."""
+    try:
+        return len(clip._tokenizer.encode(caption))
+    except Exception:
+        return len(caption.split())
+
+
+def compute_clip_score(clip, model, preprocess, device, image_path, caption):
     try:
         image = preprocess(Image.open(image_path).convert("RGB")).unsqueeze(0).to(device)
-        text = clip.tokenize([caption]).to(device)
+        text = clip.tokenize([caption], truncate=True).to(device)
         with torch.no_grad():
-            image_features = clip_model.encode_image(image)
-            text_features = clip_model.encode_text(text)
+            image_features = model.encode_image(image)
+            text_features = model.encode_text(text)
             image_features /= image_features.norm(dim=-1, keepdim=True)
             text_features /= text_features.norm(dim=-1, keepdim=True)
             score = (image_features @ text_features.T).item()
         return round(score, 4)
     except Exception as e:
         print(f"[CLIP ERROR] {image_path}: {e}")
-        return -1
+        return -1.0
+
 
 def main():
-    with open(JSON_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--json", default="./data/captions_new_v2.json",
+                   help="caption file in trainer format (list or {'samples': [...]})")
+    p.add_argument("--image-dir", default="./data/images_new")
+    p.add_argument("--out", default="weak_captions.txt",
+                   help="report file (not written with --dry-run)")
+    p.add_argument("--threshold", type=float, default=0.25,
+                   help="CLIP score below this marks a weak caption")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the report, write nothing")
+    opts = p.parse_args()
 
-    missing_fields, empty_fields, invalid_captions = {}, [], []
-    missing_images, missing_conditions, weak_clip_captions = [], [], []
-    brand_dist, objective_dist, theme_dist, audience_dist = Counter(), Counter(), Counter(), Counter()
-    cleaned_data = {}
+    samples = load_samples(opts.json)
+    if not samples:
+        raise SystemExit(f"No samples in {opts.json}")
+    clip, model, preprocess, device = load_clip()
 
-    print("\n🔍 Running full dataset scan with CLIP scoring...")
-    for fname, entry in tqdm(data.items()):
-        if not all(field in entry for field in REQUIRED_FIELDS):
-            missing_fields[fname] = [f for f in REQUIRED_FIELDS if f not in entry]
+    missing_images, empty, too_long = [], [], []
+    weak, scores = [], []
+    for s in tqdm(samples, desc="Scoring"):
+        fname = s.get("file_name")
+        caption = (s.get("caption") or "").strip()
+        if not fname:
+            missing_images.append(fname)  # record without a name
             continue
+        if not caption:
+            empty.append(fname)
+            continue
+        n_tok = count_bpe_tokens(clip, caption)
+        if n_tok > 77:
+            too_long.append((fname, n_tok))
 
-        brand = entry["brand"].strip().lower()
-        objective = entry["objective"].strip().lower()
-        audience = entry["audience"].strip().lower()
-        theme = entry["theme"].strip().lower()
-        caption = entry["caption"].strip()
-
-        if not all([brand, objective, audience, theme, caption]):
-            empty_fields.append(fname)
-        if not is_caption_valid(caption):
-            invalid_captions.append((fname, caption))
-
-        img_path = os.path.join(IMAGE_DIR, fname)
+        img_path = os.path.join(opts.image_dir, fname)
         if not os.path.exists(img_path):
             missing_images.append(fname)
             continue
 
-        clip_score = compute_clip_score(img_path, caption)
-        if clip_score < CLIP_SCORE_THRESHOLD:
-            weak_clip_captions.append((fname, clip_score, caption))
+        score = compute_clip_score(clip, model, preprocess, device, img_path, caption)
+        scores.append(score)
+        if score < opts.threshold:
+            weak.append((fname, score, caption))
 
-        if "condition" in entry:
-            cond_path = os.path.join(CONDITION_DIR, entry["condition"])
-            if not os.path.exists(cond_path):
-                missing_conditions.append(fname)
+    # ---- report ------------------------------------------------------------ #
+    lines = []
+    lines.append("# weak_captions report - review these by hand and fix or drop them")
+    lines.append(f"# threshold: CLIP score < {opts.threshold}")
+    lines.append(f"# total samples: {len(samples)} | scored: {len(scores)} | "
+                 f"empty: {len(empty)} | missing images: {len(missing_images)} | "
+                 f">77 tokens: {len(too_long)} | weak: {len(weak)}")
+    lines.append("")
+    for fname, score, cap in weak:
+        lines.append(f"{fname} [{score}]: {cap}")
+    lines.append("")
+    if too_long:
+        lines.append("# captions longer than 77 CLIP tokens (truncated for scoring):")
+        for fname, n_tok in too_long:
+            lines.append(f"{fname} [{n_tok} tokens]")
 
-        brand_dist[brand] += 1
-        objective_dist[objective] += 1
-        audience_dist[audience] += 1
-        theme_dist[theme] += 1
+    report = "\n".join(lines)
+    if opts.dry_run:
+        print(report)
+        print("\n[dry-run] nothing written.")
+        return
 
-        cleaned_data[fname] = {
-            "brand": brand,
-            "caption": caption,
-            "objective": objective,
-            "audience": audience,
-            "theme": theme,
-            "clip_score": clip_score,
-            **({ "condition": entry["condition"] } if "condition" in entry else {})
-        }
+    with open(opts.out, "w", encoding="utf-8") as f:
+        f.write(report + "\n")
 
-    # Summary
-    print(f"\n✅ Total valid samples: {len(cleaned_data)}")
-    print(f"❌ Missing fields: {len(missing_fields)}")
-    print(f"⚠️ Empty fields: {len(empty_fields)}")
-    print(f"⚠️ Invalid captions: {len(invalid_captions)}")
-    print(f"🖼️ Missing images: {len(missing_images)}")
-    print(f"📉 Weak CLIP captions (< {CLIP_SCORE_THRESHOLD}): {len(weak_clip_captions)}")
+    if scores:
+        mean = sum(scores) / len(scores)
+        print(f"\nMean CLIP score: {mean:.4f} | min {min(scores):.4f} | max {max(scores):.4f}")
+    print(f"\nTotal: {len(samples)} | scored {len(scores)} | empty {len(empty)} | "
+          f"missing images {len(missing_images)} | >77 tokens {len(too_long)} | "
+          f"weak (< {opts.threshold}) {len(weak)}")
+    print(f"Report written to {opts.out}")
 
-    print("\n--- Label Distributions ---")
-    print(f"Brands: {brand_dist}")
-    print(f"Objectives: {objective_dist}")
-    print(f"Audiences: {audience_dist}")
-    print(f"Themes: {theme_dist}")
-
-    if SAVE_CLEANED:
-        with open("captions_cleaned_clip.json", "w", encoding="utf-8") as f:
-            json.dump(cleaned_data, f, indent=2)
-        print("\n✅ Saved cleaned + scored dataset as 'captions_cleaned_clip.json'")
-
-    if SAVE_WEAK_CAPTIONS:
-        with open("weak_captions.txt", "w", encoding="utf-8") as f:
-            for fname, score, cap in weak_clip_captions:
-                f.write(f"{fname} [{score}]: {cap}\n")
-        print("⚠️ Saved weak caption report as 'weak_captions.txt'")
 
 if __name__ == "__main__":
     main()

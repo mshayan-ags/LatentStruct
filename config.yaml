@@ -1,0 +1,15 @@
+# Example config for load_config.py - only keys you want to change are required.
+training:
+  batch_size: 1          # micro-batch size
+  grad_accum_steps: 4    # effective batch = batch_size * grad_accum_steps
+  epochs: 50
+  learning_rate: 1.0e-4  # LoRA typically wants ~1e-4
+  weight_decay: 0.01
+  num_workers: 4
+  max_train_steps: 10000 # optimizer updates, not micro-batches
+  patience: 5            # early stopping on validation loss
+
+paths:
+  captions_file: ./data/captions_new_v2.json
+  image_dir: ./data/images_new
+  output_dir: output

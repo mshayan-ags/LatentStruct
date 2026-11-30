@@ -1,212 +1,179 @@
-import os
+#!/usr/bin/env python
+"""
+dataset_generator.py - caption real-estate frames with BLIP2 only.
+
+Rewrite per AGENTS.md (Section 4.3). The previous version built captions like
+"A cinematic depiction of a building, reflecting timeless design ..." where the
+intro and ending were chosen independently of the image - half of every caption
+was random noise, wasting CLIP capacity and pushing captions past 77 tokens.
+
+This version:
+
+  * Uses only BLIP2's ``visual_description`` as the training caption (BLIP1's
+    short caption is usually too generic and only adds noise).
+  * Never renames images in place.
+  * Runs on a single GPU (cuda:0 when available, else CPU).
+  * Keeps captions inside the CLIP window: generate with ``max_new_tokens=80``
+    and truncate to ~60 tokens as a safety net.
+  * Optionally appends a fixed domain phrase with ``--trailing-tags`` - but ONLY
+    as trailing tokens, never as a prefix the image cannot justify.
+
+Output matches the trainer format - a JSON list:
+
+    [{"file_name": "...", "caption": "..."}]
+
+Usage
+-----
+  python utils/dataset_generator.py --image-dir ./data/images_new --out ./data/captions_new_v2.json
+  python utils/dataset_generator.py --resume          # skip files already in --out
+  python utils/dataset_generator.py --trailing-tags "luxury residential architecture"
+
+Requires: transformers (BLIP2), torch, pillow, tqdm.
+"""
+import argparse
 import json
-import random
-import time
+import os
+
+import torch
 from PIL import Image
 from tqdm import tqdm
-import torch
-from transformers import BlipProcessor, BlipForConditionalGeneration
-from transformers import Blip2Processor, Blip2ForConditionalGeneration
+from transformers import Blip2ForConditionalGeneration, Blip2Processor
 
-# Paths
-image_dir = "./data/images_new"
-output_json = "captions_new.json"
+PROMPT = "describe this real-estate image in one detailed sentence:"
 
-# Load BLIP2 (visual description)
-blip2_processor = Blip2Processor.from_pretrained("Salesforce/blip2-opt-2.7b",torch_dtype=torch.float16)
-blip2_model = Blip2ForConditionalGeneration.from_pretrained(
-    "Salesforce/blip2-opt-2.7b", torch_dtype=torch.float16
-).to("cuda:1")
-
-# Load BLIP1 (short caption)
-blip1_processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base",torch_dtype=torch.float16)
-blip1_model = BlipForConditionalGeneration.from_pretrained(
-    "Salesforce/blip-image-captioning-base",torch_dtype=torch.float16
-).to("cuda:0")
+FALLBACK_CAPTION = "modern real estate architecture"
 
 
-# Prompt improvements for better BLIP2 results
-blip2_prompts = [
-    "What is the setting and subject of this architectural image?",
-    "Describe the design elements, materials, and textures.",
-    "How is lighting used to enhance the visual impact?",
-    "What perspective or angle is this image captured from?"
-]
-
-INTRO_TEMPLATES = [
-    "A cinematic depiction of",
-    "An intricately detailed view of",
-    "A lifelike architectural scene showcasing",
-    "An artistic visualization of",
-    "A concept image highlighting",
-    "A realistic portrayal of",
-    "A visually compelling design of",
-    "A polished architectural composition featuring",
-    "A styled presentation of",
-    "A beautifully crafted view of",
-    "An immersive perspective of",
-    "A creative visual interpretation of",
-    "A refined expression of architectural intent in",
-    "An elegantly designed snapshot of",
-    "A layout that captures the design language of",
-    "A promotional scene displaying",
-    "An engaging presentation of",
-    "A thoughtfully framed perspective of",
-    "An urban lifestyle depiction centered on",
-    "A design-focused illustration of",
-    "A professional representation of",
-    "A vibrant architectural composition emphasizing",
-    "An elegant showcase of structure and space in",
-    "A branding-oriented visualization of",
-    "A clean and modern portrayal of",
-    "A context-aware illustration of",
-    "A design narrative focused on",
-    "A visually enriched view into",
-    "An architectural experience highlighting",
-    "A scene conveying depth, light, and proportion in",
-    "A marketing-forward perspective of",
-    "A vision-rich snapshot of",
-    "A refined take on structural harmony in",
-    "An identity-driven visual frame of",
-    "A minimalist composition reflecting the core of",
-    "A high-clarity representation of",
-    "An emotive image showcasing spatial intent in",
-    "An expertly lit view revealing the beauty of",
-    "A brand-conscious spatial visualization of",
-    "An image emphasizing architectural flow and rhythm in",
-    "A detail-forward composition of",
-    "An environment-driven visual context of",
-    "A styled architectural highlight focusing on",
-    "A serene and cohesive perspective of",
-    "A well-balanced conceptual scene featuring",
-    "An urban-inspired visual focus on",
-    "A designer-curated showcase of",
-    "A clarity-focused architectural glimpse into",
-    "A structured and expressive portrayal of",
-    "A visual that communicates architectural intent in"
-]
+def pick_device(requested):
+    if requested and requested != "auto":
+        return torch.device(requested)
+    return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 
-PROJECT_ENDINGS = [
-    "capturing the essence of the Metropolis Signature vision by Motiwala Builders.",
-    "reflecting timeless design blended with modern urban living.",
-    "highlighting innovative planning, sustainability, and elegance.",
-    "showcasing the bold architectural identity of Metropolis Signature.",
-    "designed with a harmonious balance of luxury and livability.",
-    "expressing the architectural ambition behind future-ready communities.",
-    "bringing to life the sophistication of contemporary real estate aesthetics.",
-    "emphasizing form, function, and lifestyle in one unified concept.",
-    "demonstrating upscale city living rooted in thoughtful design.",
-    "merging architectural clarity with urban vibrance.",
-    "crafted to inspire confidence in premium real estate buyers.",
-    "symbolizing next-generation residential innovation and scale.",
-    "bridging the gap between artful design and practical use.",
-    "portraying the future of city-centric vertical living.",
-    "celebrating iconic design made for modern families.",
-    "enabling refined lifestyles within elegant spaces.",
-    "positioned as a hallmark of luxury and comfort.",
-    "tailored for discerning urban investors and dwellers alike.",
-    "crafted to fit perfectly into the modern skyline.",
-    "redefining how we visualize home in a dense urban future.",
-    "grounded in purpose-driven architecture and aesthetics.",
-    "evoking feelings of openness, space, and serenity.",
-    "rooted in timeless structural intelligence and elegance.",
-    "embodying a seamless blend of design and innovation.",
-    "representing the perfect synergy between lifestyle and layout.",
-    "bringing new dimensions to architectural storytelling.",
-    "inviting you into a world of prestige and poise.",
-    "setting new benchmarks in visual real estate marketing.",
-    "built on a vision of comfort, connectivity, and class.",
-    "reshaping the horizon with contemporary minimalism.",
-    "aligning with a broader mission of sustainable development.",
-    "curated for a premium urban narrative experience.",
-    "standing as a testament to creative collaboration.",
-    "illustrating the narrative of modern urban evolution.",
-    "offering a bold perspective on luxury dwelling.",
-    "framing the vision of aspirational architecture.",
-    "supporting smart-living integration and clean form.",
-    "reviving the tradition of grand design with a modern twist.",
-    "resonating with the spirit of high-value investment.",
-    "offering a lifestyle deeply connected to form and flow.",
-    "tailored to blend with nature and high-tech living.",
-    "making a compelling case for iconic urban identity.",
-    "unfolding architectural elegance across vertical lines.",
-    "presenting artistic lines with engineering brilliance.",
-    "channeling design excellence through a clean footprint.",
-    "illuminating the potential of inner-city comfort.",
-    "manifesting the future of responsible architecture.",
-    "conceptualized as a haven of clarity and convenience.",
-    "bringing structure and soul into a single compelling view.",
-    "supporting multi-functional living with refined geometry.",
-    "anchored in purpose, pride, and presentation."
-]
+def load_model(model_name, device):
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    print(f"Loading {model_name} on {device} ({dtype})...")
+    processor = Blip2Processor.from_pretrained(model_name)
+    model = Blip2ForConditionalGeneration.from_pretrained(
+        model_name, torch_dtype=dtype
+    ).to(device).eval()
+    return processor, model
 
-# Collect images
-image_files = sorted([
-    f for f in os.listdir(image_dir)
-    if f.lower().endswith((".jpg", ".jpeg", ".png"))
-])
 
-captions_data = []
+def clean_caption(raw, prompt):
+    """Strip the prompt echo (BLIP2 occasionally repeats it) and whitespace."""
+    cap = (raw or "").strip()
+    if prompt and cap.lower().startswith(prompt.lower()):
+        cap = cap[len(prompt):].lstrip(" .,:;-")
+    return " ".join(cap.split())
 
-for i, file in enumerate(tqdm(image_files)):
-    try:
-        new_name = f"image_{i:01d}.jpg"
-        old_path = os.path.join(image_dir, file)
-        new_path = os.path.join(image_dir, new_name)
 
-        # # Rename file
-        os.rename(old_path, new_path)
-        image = Image.open(new_path).convert("RGB")
+def truncate_tokens(caption, max_tokens):
+    """Hard cap on words as a rough CLIP-token budget (~word-per-token)."""
+    words = caption.split()
+    if len(words) <= max_tokens:
+        return caption
+    return " ".join(words[:max_tokens]).rstrip(" .,:;-")
 
-        if image.getbbox() is None:
-            continue  # Skip empty images
 
-        # Short caption (BLIP1)
-        caption_inputs = blip1_processor(images=image, return_tensors="pt").to("cuda:0")
-        caption_output = blip1_model.generate(**caption_inputs, max_new_tokens=40)
-        base_caption = blip1_processor.decode(caption_output[0], skip_special_tokens=True).strip().capitalize()
+def append_trailing_tags(caption, tags, max_tokens):
+    """Append fixed domain phrases as trailing tokens only, within the budget."""
+    words = caption.split()
+    for tag in tags:
+        extra = tag.split()
+        if len(words) + len(extra) + 1 > max_tokens:
+            continue  # skip tags that would overflow the CLIP window
+        caption = f"{caption.rstrip(' .,:;-')}, {tag}"
+        words = caption.split()
+    return caption
 
-        if base_caption.lower() in ["a building", "an image", "a photo", "an object"] or len(base_caption.split()) < 4:
-            base_caption = "A modern architectural structure"
 
-        # Description generation (BLIP2)
-        visual_chunks = []
-        for prompt in blip2_prompts:
-            for _ in range(2):  # Try up to 2 times
-                try:
-                    inputs = blip2_processor(images=image, text=prompt, return_tensors="pt").to("cuda:1")
-                    outputs = blip2_model.generate(**inputs, max_new_tokens=150)
-                    visual_chunks.append(
-                        blip2_processor.decode(outputs[0], skip_special_tokens=True).strip()
-                    )
-                    break
-                except Exception as e:
-                    print(f"🔁 Retry BLIP2 for {new_name}: {e}")
-                    time.sleep(1)
+def load_existing(out_path):
+    """Return {file_name: record} for resume, {} when the file is absent."""
+    if not os.path.exists(out_path):
+        return {}
+    with open(out_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and "samples" in data:
+        data = data["samples"]
+    return {d.get("file_name"): d for d in data if isinstance(d, dict) and d.get("file_name")}
 
-        # Combine description
-        visual_description = " ".join(visual_chunks)
 
-        # Final caption
-        intro = random.choice(INTRO_TEMPLATES)
-        ending = random.choice(PROJECT_ENDINGS) if random.random() < 0.2 else "highlighting refined architectural visuals and urban integration."
-        full_caption = f"{intro} {base_caption.lower()}, {ending}"
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--image-dir", default="./data/images_new")
+    p.add_argument("--out", default="./data/captions_new_v2.json")
+    p.add_argument("--model", default="Salesforce/blip2-opt-2.7b")
+    p.add_argument("--max-new-tokens", type=int, default=80)
+    p.add_argument("--max-caption-tokens", type=int, default=60)
+    p.add_argument("--trailing-tags", nargs="*", default=[],
+                   help="fixed domain phrases appended as trailing tokens, e.g. "
+                        "--trailing-tags 'luxury residential architecture'")
+    p.add_argument("--device", default="auto", help="auto, cuda:0, cpu, ...")
+    p.add_argument("--resume", action="store_true",
+                   help="skip file_names already present in --out")
+    opts = p.parse_args()
 
-        print(f"🖼️ {new_name} => {full_caption}")
+    image_dir = opts.image_dir
+    if not os.path.isdir(image_dir):
+        raise SystemExit(f"Image dir not found: {image_dir}")
+    files = sorted(
+        f for f in os.listdir(image_dir)
+        if f.lower().endswith((".jpg", ".jpeg", ".png"))
+    )
+    if not files:
+        raise SystemExit(f"No images found in {image_dir}")
 
-        # Save result
-        captions_data.append({
-            "file_name": new_name,
-            "caption": full_caption,
-            "description": visual_description  # ✅ actual generated content
-        })
+    existing = load_existing(opts.out) if opts.resume else {}
+    if opts.resume:
+        todo = [f for f in files if f not in existing]
+        print(f"Resume: {len(existing)} already captioned, {len(todo)} to do")
+    else:
+        todo = files
+    if not todo:
+        print("Nothing to do - every image is already captioned.")
+        return
 
-    except Exception as e:
-        print(f"⚠️ Skipped {new_name} due to error: {e}")
+    device = pick_device(opts.device)
+    processor, model = load_model(opts.model, device)
 
-# Save JSON
-with open(output_json, "w", encoding="utf-8") as f:
-    json.dump(captions_data, f, indent=2)
+    records, skipped = list(existing.values()), 0
+    for file in tqdm(todo, desc="Captions"):
+        try:
+            image = Image.open(os.path.join(image_dir, file)).convert("RGB")
+            if image.getbbox() is None:
+                skipped += 1
+                continue  # blank image
 
-print(f"\n✅ Captions saved to {output_json}")
+            inputs = processor(images=image, text=PROMPT, return_tensors="pt").to(device)
+            with torch.no_grad():
+                out = model.generate(**inputs, max_new_tokens=opts.max_new_tokens)
+            raw = processor.decode(out[0], skip_special_tokens=True)
+
+            caption = clean_caption(raw, PROMPT)
+            caption = truncate_tokens(caption, opts.max_caption_tokens)
+            caption = append_trailing_tags(caption, opts.trailing_tags,
+                                           opts.max_caption_tokens)
+            if not caption:
+                caption = FALLBACK_CAPTION
+
+            records.append({"file_name": file, "caption": caption})
+            print(f"  {file} => {caption[:110]}")
+        except Exception as e:
+            skipped += 1
+            print(f"[skip] {file}: {e}")
+
+    out_path = opts.out
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2, ensure_ascii=False)
+
+    long = [r for r in records if len(r["caption"].split()) > opts.max_caption_tokens]
+    print(f"\nSaved {len(records)} captions to {out_path} ({skipped} skipped).")
+    if long:
+        print(f"[warn] {len(long)} captions still exceed {opts.max_caption_tokens} words - "
+              f"raise --max-caption-tokens or shorten them manually.")
+
+
+if __name__ == "__main__":
+    main()
