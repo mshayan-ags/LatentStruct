@@ -32,20 +32,19 @@ import os
 import torch
 from PIL import Image
 from tqdm import tqdm
+from transformers import CLIPModel, CLIPProcessor
+
+CLIP_ID = "openai/clip-vit-large-patch14"  # cached locally, loads offline
+
+REPORT_HEADER = f"# CLIP model: {CLIP_ID}"
 
 
 def load_clip():
-    try:
-        import clip
-    except ImportError as e:
-        raise SystemExit(
-            "clip is required to run this scorer (pip install clip). "
-            "It is an optional dataset helper - the trainer does not need it."
-        ) from e
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Loading CLIP ViT-B/32 on {device}...")
-    model, preprocess = clip.load("ViT-B/32", device=device)
-    return clip, model, preprocess, device
+    print(f"Loading {CLIP_ID} on {device}...")
+    model = CLIPModel.from_pretrained(CLIP_ID).to(device).eval()
+    processor = CLIPProcessor.from_pretrained(CLIP_ID)
+    return model, processor, device
 
 
 def load_samples(path):
@@ -62,24 +61,26 @@ def load_samples(path):
     raise ValueError(f"{path}: unexpected JSON shape ({type(data).__name__})")
 
 
-def count_bpe_tokens(clip, caption):
+def count_bpe_tokens(processor, caption):
     """Real BPE token count (before any truncation); word count as fallback."""
     try:
-        return len(clip._tokenizer.encode(caption))
+        return len(processor.tokenizer.encode(caption))
     except Exception:
         return len(caption.split())
 
 
-def compute_clip_score(clip, model, preprocess, device, image_path, caption):
+def compute_clip_score(model, processor, device, image_path, caption):
     try:
-        image = preprocess(Image.open(image_path).convert("RGB")).unsqueeze(0).to(device)
-        text = clip.tokenize([caption], truncate=True).to(device)
+        image = Image.open(image_path).convert("RGB")
+        inputs = processor(text=[caption], images=[image],
+                           return_tensors="pt", padding=True, truncation=True).to(device)
         with torch.no_grad():
-            image_features = model.encode_image(image)
-            text_features = model.encode_text(text)
-            image_features /= image_features.norm(dim=-1, keepdim=True)
-            text_features /= text_features.norm(dim=-1, keepdim=True)
-            score = (image_features @ text_features.T).item()
+            feats = model(**inputs)
+            img_f = feats.image_embeds
+            txt_f = feats.text_embeds
+            img_f = img_f / img_f.norm(dim=-1, keepdim=True)
+            txt_f = txt_f / txt_f.norm(dim=-1, keepdim=True)
+            score = (img_f @ txt_f.T).item()
         return round(score, 4)
     except Exception as e:
         print(f"[CLIP ERROR] {image_path}: {e}")
@@ -102,7 +103,7 @@ def main():
     samples = load_samples(opts.json)
     if not samples:
         raise SystemExit(f"No samples in {opts.json}")
-    clip, model, preprocess, device = load_clip()
+    model, processor, device = load_clip()
 
     missing_images, empty, too_long = [], [], []
     weak, scores = [], []
@@ -115,7 +116,7 @@ def main():
         if not caption:
             empty.append(fname)
             continue
-        n_tok = count_bpe_tokens(clip, caption)
+        n_tok = count_bpe_tokens(processor, caption)
         if n_tok > 77:
             too_long.append((fname, n_tok))
 
@@ -124,13 +125,13 @@ def main():
             missing_images.append(fname)
             continue
 
-        score = compute_clip_score(clip, model, preprocess, device, img_path, caption)
+        score = compute_clip_score(model, processor, device, img_path, caption)
         scores.append(score)
         if score < opts.threshold:
             weak.append((fname, score, caption))
 
     # ---- report ------------------------------------------------------------ #
-    lines = []
+    lines = [REPORT_HEADER]
     lines.append("# weak_captions report - review these by hand and fix or drop them")
     lines.append(f"# threshold: CLIP score < {opts.threshold}")
     lines.append(f"# total samples: {len(samples)} | scored: {len(scores)} | "

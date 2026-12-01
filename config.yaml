@@ -10,6 +10,6 @@ training:
   patience: 5            # early stopping on validation loss
 
 paths:
-  captions_file: ./data/captions_new_v2.json
-  image_dir: ./data/images_new
+  captions_file: ./data/captions.json
+  image_dir: ./data/images
   output_dir: output

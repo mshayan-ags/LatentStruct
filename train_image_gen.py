@@ -2,12 +2,12 @@
 """
 SDXL + LoRA + Canny-ControlNet trainer for real-estate flyers (single GPU).
 
-Rewrite of scripts/train_image_gen.py with the audit fixes applied.
+Rewrite of train_image_gen.py with the audit fixes applied.
 
 Usage
 -----
-  python scripts/train_image_gen_fixed.py --save_ema
-  python scripts/train_image_gen_fixed.py --resume_from latest --save_ema
+  python train_image_gen.py --save_ema
+  python train_image_gen.py --resume_from latest --save_ema
 
 Notes
 -----
@@ -176,7 +176,13 @@ def encode_prompts(prompts, tokenizers, encoders, device):
         ).input_ids.to(device)
         out = enc(ids, output_hidden_states=True)
         embeds.append(out.hidden_states[-2])
-        pooled = out.text_embeds  # only the last encoder has a projection
+        # Only the last encoder (CLIP-G, CLIPTextModelWithProjection) carries a
+        # projection; the first (CLIPTextModel) returns BaseModelOutputWithPooling,
+        # which has no `text_embeds` attribute (transformers >= 4.45 / 5.x).
+        if hasattr(out, "text_embeds"):
+            pooled = out.text_embeds
+    if pooled is None:
+        raise RuntimeError("No encoder output provided `text_embeds` (pooled CLIP-G embedding).")
     return torch.cat(embeds, dim=-1), pooled
 
 

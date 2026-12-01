@@ -37,7 +37,12 @@ import os
 import torch
 from PIL import Image
 from tqdm import tqdm
-from transformers import Blip2ForConditionalGeneration, Blip2Processor
+from transformers import (
+    Blip2ForConditionalGeneration,
+    Blip2Processor,
+    BlipForConditionalGeneration,
+    BlipProcessor,
+)
 
 PROMPT = "describe this real-estate image in one detailed sentence:"
 
@@ -53,11 +58,18 @@ def pick_device(requested):
 def load_model(model_name, device):
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     print(f"Loading {model_name} on {device} ({dtype})...")
-    processor = Blip2Processor.from_pretrained(model_name)
-    model = Blip2ForConditionalGeneration.from_pretrained(
-        model_name, torch_dtype=dtype
-    ).to(device).eval()
-    return processor, model
+    is_blip2 = "blip2" in model_name.lower()
+    if is_blip2:
+        processor = Blip2Processor.from_pretrained(model_name)
+        model = Blip2ForConditionalGeneration.from_pretrained(
+            model_name, torch_dtype=dtype
+        ).to(device).eval()
+    else:  # BLIP1 (base / large)
+        processor = BlipProcessor.from_pretrained(model_name)
+        model = BlipForConditionalGeneration.from_pretrained(
+            model_name, torch_dtype=dtype
+        ).to(device).eval()
+    return processor, model, is_blip2
 
 
 def clean_caption(raw, prompt):
@@ -135,7 +147,7 @@ def main():
         return
 
     device = pick_device(opts.device)
-    processor, model = load_model(opts.model, device)
+    processor, model, is_blip2 = load_model(opts.model, device)
 
     records, skipped = list(existing.values()), 0
     for file in tqdm(todo, desc="Captions"):
@@ -145,12 +157,19 @@ def main():
                 skipped += 1
                 continue  # blank image
 
-            inputs = processor(images=image, text=PROMPT, return_tensors="pt").to(device)
-            with torch.no_grad():
-                out = model.generate(**inputs, max_new_tokens=opts.max_new_tokens)
-            raw = processor.decode(out[0], skip_special_tokens=True)
+            if is_blip2:
+                inputs = processor(images=image, text=PROMPT, return_tensors="pt").to(device)
+                with torch.no_grad():
+                    out = model.generate(**inputs, max_new_tokens=opts.max_new_tokens)
+                raw = processor.decode(out[0], skip_special_tokens=True)
+                caption = clean_caption(raw, PROMPT)
+            else:
+                inputs = processor(images=image, return_tensors="pt").to(device)
+                with torch.no_grad():
+                    out = model.generate(**inputs, max_new_tokens=opts.max_new_tokens)
+                raw = processor.decode(out[0], skip_special_tokens=True).strip()
+                caption = " ".join(raw.split())
 
-            caption = clean_caption(raw, PROMPT)
             caption = truncate_tokens(caption, opts.max_caption_tokens)
             caption = append_trailing_tags(caption, opts.trailing_tags,
                                            opts.max_caption_tokens)
@@ -158,7 +177,7 @@ def main():
                 caption = FALLBACK_CAPTION
 
             records.append({"file_name": file, "caption": caption})
-            print(f"  {file} => {caption[:110]}")
+            print(f"  {file} => {caption[:110]}", flush=True)
         except Exception as e:
             skipped += 1
             print(f"[skip] {file}: {e}")
