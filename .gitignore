@@ -1,1 +1,7 @@
 __pycache__
+smoke_a
+.torch_cache
+.depth_model
+.clip_cache
+*.log
+*.txt

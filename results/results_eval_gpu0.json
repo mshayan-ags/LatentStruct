@@ -1,0 +1,443 @@
+{
+  "_status": {
+    "date": "2026-12-21",
+    "training": "IN PROGRESS - runs D (LoRA+Canny) and E (DoRA+Canny) training at 750 optimizer steps, early stopping disabled (patience 999, final-step adapter per corrected Section 5.1); run C (LoRA, s=0) pending; A and B are inference-only baselines",
+    "evaluation": "NOT RUN - by_scale metric cells null until evaluate_runs.py runs on the held-out test set (B/D/E sampled at s in {0.3, 0.5, 0.7, 1.0})",
+    "note": "Configuration IDs follow the manuscript Table 4: A=SDXL base (captions only), B=Canny ControlNet only, C=LoRA conditioning scale 0 (captions only), D=LoRA+Canny, E=DoRA+Canny. Depth/full-FT are exploration only, excluded from paper tables."
+  },
+  "_plan": {
+    "paper_configs": {
+      "A": {
+        "controlnet": "none",
+        "adapter": "none",
+        "train": false,
+        "scales": [
+          "none"
+        ],
+        "inputs": "captions only",
+        "desc": "SDXL base text-to-image baseline"
+      },
+      "B": {
+        "controlnet": "canny",
+        "adapter": "none",
+        "train": false,
+        "scales": [
+          "0.3",
+          "0.5",
+          "0.7",
+          "1.0"
+        ],
+        "inputs": "captions + edge maps",
+        "desc": "Canny ControlNet only"
+      },
+      "C": {
+        "controlnet": "none (s=0)",
+        "adapter": "LoRA",
+        "train": true,
+        "scales": [
+          "none"
+        ],
+        "inputs": "captions only",
+        "desc": "LoRA, conditioning scale 0"
+      },
+      "D": {
+        "controlnet": "canny",
+        "adapter": "LoRA",
+        "train": true,
+        "scales": [
+          "0.3",
+          "0.5",
+          "0.7",
+          "1.0"
+        ],
+        "inputs": "captions + edge maps",
+        "desc": "LoRA + Canny ControlNet"
+      },
+      "E": {
+        "controlnet": "canny",
+        "adapter": "DoRA",
+        "train": true,
+        "scales": [
+          "0.3",
+          "0.5",
+          "0.7",
+          "1.0"
+        ],
+        "inputs": "captions + edge maps",
+        "desc": "DoRA + Canny ControlNet"
+      }
+    },
+    "protocol": {
+      "budget_steps": 750,
+      "effective_batch": 4,
+      "epochs_equiv": 50,
+      "lr": "1e-4, cosine, 100-step warmup",
+      "adapter_selection": "FINAL-STEP adapter is exported and reported (corrected Section 5.1: <20 val samples); validation loss is diagnostic only; early stopping and best-checkpoint selection DISABLED (patience 999)",
+      "shared_across_configs": "captions, sampler, guidance scale, step count, seeds; configs B/D/E additionally share edge maps (A and C do NOT see edge maps)",
+      "eval_images": "B/D/E: 55 test images x 4 scales x 4 samples = 880 per config; A/C: 55 x 1 x 4 = 220"
+    },
+    "trainer_fixes_applied": [
+      "save_lora_dir strips 'base_model.model.' so pytorch_lora_weights.safetensors loads via pipe.load_lora_weights (verified at key resolution; real-weight reload check pending on first checkpoint, for D AND E)",
+      "seconds_per_step (EMA), peak_gpu_mem_gb and best_step logged per run",
+      "controlled same-GPU timing block (D and E, one card, warmup discarded, mean +/- sd) pending"
+    ],
+    "split": {
+      "train_frames": 59,
+      "train_properties": [
+        "burj_al_arab",
+        "burj_khalifa",
+        "cayan_tower",
+        "dubai_frame",
+        "emirates_towers",
+        "jumeirah_beach",
+        "princess_tower"
+      ],
+      "val_frames": 3,
+      "val_properties": [
+        "atlantis_the_palm",
+        "dubai_mall"
+      ],
+      "test_frames": 55,
+      "test_properties": [
+        "ain_dubai",
+        "downtown_dubai",
+        "dubai_marina"
+      ]
+    },
+    "paper_text_consistency": [
+      "FIX NEEDED: paper Section 5.1 says '62 frames for training'; actual is 59 (62 - 3-frame property-held-out val)",
+      "FIX NEEDED: validation set description - property-level 3 frames (dubai_mall, atlantis_the_palm), not random 5% of training",
+      "FIX NEEDED: Section 3.5 'lowest-loss live adapter retained' vs Section 5.1 '<20 val -> final step' contradiction - resolved as final-step adapter, best-checkpoint selection disabled",
+      "FIX NEEDED: 'all configurations share edge maps' is false for A and C",
+      "FIX NEEDED: Table 6 needs config x scale rows (or separate sweep table) for the s sweep of B/D/E",
+      "FIX NEEDED: elevate pre-training contamination (test landmarks are famous, likely in SDXL pretraining) from limitation to experimental-design caveat"
+    ]
+  },
+  "dataset": {
+    "name": "Dubai landmarks (Wikipedia downloads, recovered_download_dubai_dataset.py)",
+    "captions_file": "data/captions.json",
+    "frames_kept": 117,
+    "frames_discarded": 0,
+    "unique_properties": 12,
+    "property_frame_counts": {
+      "dubai_marina": 21,
+      "downtown_dubai": 19,
+      "ain_dubai": 15,
+      "emirates_towers": 14,
+      "burj_khalifa": 13,
+      "dubai_frame": 10,
+      "jumeirah_beach": 10,
+      "princess_tower": 5,
+      "burj_al_arab": 4,
+      "cayan_tower": 3,
+      "atlantis_the_palm": 2,
+      "dubai_mall": 1
+    },
+    "split": {
+      "policy": "test = 3 held-out properties (55 frames); val = 2 smallest properties (3 frames); train = 7 properties (59 frames); sum = 117",
+      "train": {
+        "frames": 59,
+        "properties": [
+          "burj_al_arab",
+          "burj_khalifa",
+          "cayan_tower",
+          "dubai_frame",
+          "emirates_towers",
+          "jumeirah_beach",
+          "princess_tower"
+        ]
+      },
+      "validation": {
+        "frames": 3,
+        "properties": [
+          "atlantis_the_palm",
+          "dubai_mall"
+        ]
+      },
+      "test": {
+        "frames": 55,
+        "properties": [
+          "ain_dubai",
+          "downtown_dubai",
+          "dubai_marina"
+        ]
+      },
+      "held_out_for_testing": [
+        "ain_dubai",
+        "downtown_dubai",
+        "dubai_marina"
+      ],
+      "note": "trainer's internal early-stopping val split (random 5%) is separate and diagnostic only"
+    },
+    "caption_lengths": {
+      "words": {
+        "min": 6,
+        "mean": 12.5,
+        "max": 20,
+        "p50": 12,
+        "p90": 16
+      },
+      "clip_tokens": {
+        "min": 8,
+        "mean": 15.5,
+        "max": 24,
+        "p50": 15,
+        "p90": 20
+      },
+      "truncated_at_77": 0
+    },
+    "memorization": {
+      "n_test_frames": 55,
+      "n_train_frames": 59,
+      "p50": 0.85595703125,
+      "p95": 0.9096191406249999,
+      "p99": 0.921142578125,
+      "max": 0.927734375,
+      "frac_gt_0.90": 0.12727272727272726,
+      "frac_gt_0.95": 0.0,
+      "per_property": {
+        "ain_dubai": {
+          "mean": 0.7865234375,
+          "p95": 0.8529785156249999,
+          "n": 15
+        },
+        "downtown_dubai": {
+          "mean": 0.8664165296052632,
+          "p95": 0.909716796875,
+          "n": 19
+        },
+        "dubai_marina": {
+          "mean": 0.8569568452380952,
+          "p95": 0.9140625,
+          "n": 21
+        }
+      },
+      "note": "max CLIP ViT-B/32 cosine similarity of each held-out test frame to its nearest training frame; high p95 indicates test/train domain overlap (pre-training contamination confound)"
+    }
+  },
+  "runs": {
+    "A": {
+      "label": "SDXL base (captions only)",
+      "adapter_type": "none",
+      "condition_type": "none",
+      "train": false,
+      "gpu": null,
+      "checkpoints": {
+        "best": null,
+        "best_ema": null,
+        "final": null,
+        "final_ema": null
+      },
+      "training": {
+        "seconds_per_step": null,
+        "peak_gpu_mem_gb": null,
+        "best_step": null,
+        "best_val_loss": null,
+        "total_optimizer_steps": null,
+        "total_epochs": null
+      },
+      "metrics": {
+        "by_scale": {
+          "none": {
+            "kid": 0.06872746348381042,
+            "fid": 231.7632065244195,
+            "clipscore": 0.28831010298295456,
+            "edge_f1": null,
+            "ssim": 0.22296547059985725,
+            "n_real": 55,
+            "n_generated": 220,
+            "per_property": {
+              "ain_dubai": {
+                "n": 60,
+                "clipscore": 0.28288370768229165,
+                "edge_f1": null,
+                "ssim": 0.24207268518706163
+              },
+              "downtown_dubai": {
+                "n": 76,
+                "clipscore": 0.28173988743832235,
+                "edge_f1": null,
+                "ssim": 0.23635105930856967
+              },
+              "dubai_marina": {
+                "n": 84,
+                "clipscore": 0.29813058035714285,
+                "edge_f1": null,
+                "ssim": 0.19720668944397143
+              }
+            }
+          }
+        },
+        "bootstrap": {
+          "n_test_properties": 3,
+          "by_scale": {
+            "none": {
+              "clipscore_mean": 0.2883003652894862,
+              "clipscore_ci95": [
+                0.28173988743832235,
+                0.29813058035714285
+              ],
+              "edge_f1_mean": null,
+              "edge_f1_ci95": [
+                null,
+                null
+              ],
+              "ssim_mean": 0.2230484146176176,
+              "ssim_ci95": [
+                0.19720668944397143,
+                0.24207268518706163
+              ]
+            }
+          }
+        },
+        "_eval_seed": 0,
+        "_num_samples_per_image": 4,
+        "_adapter": "final"
+      }
+    },
+    "B": {
+      "label": "Canny ControlNet only",
+      "adapter_type": "none",
+      "condition_type": "canny",
+      "train": false,
+      "gpu": null,
+      "checkpoints": {
+        "best": null,
+        "best_ema": null,
+        "final": null,
+        "final_ema": null
+      },
+      "training": {
+        "seconds_per_step": null,
+        "peak_gpu_mem_gb": null,
+        "best_step": null,
+        "best_val_loss": null,
+        "total_optimizer_steps": null,
+        "total_epochs": null
+      },
+      "metrics": {
+        "by_scale": {},
+        "bootstrap": {
+          "n_test_properties": 3,
+          "by_scale": {}
+        }
+      }
+    },
+    "C": {
+      "label": "LoRA, conditioning scale 0 (captions only)",
+      "adapter_type": "LoRA",
+      "condition_type": "none (s=0)",
+      "train": true,
+      "gpu": null,
+      "checkpoints": {
+        "best": "runs\\C\\best",
+        "best_ema": "runs\\C\\best_ema",
+        "final": "runs\\C\\final",
+        "final_ema": "runs\\C\\final_ema"
+      },
+      "training": {
+        "seconds_per_step": 8.003491013737333,
+        "peak_gpu_mem_gb": 9.750778368,
+        "best_step": 504,
+        "best_val_loss": 0.13852160135284067,
+        "total_optimizer_steps": 750,
+        "total_epochs": null
+      },
+      "metrics": {
+        "by_scale": {},
+        "bootstrap": {
+          "n_test_properties": 3,
+          "by_scale": {}
+        }
+      }
+    },
+    "D": {
+      "label": "LoRA + Canny",
+      "adapter_type": "LoRA",
+      "condition_type": "canny",
+      "train": true,
+      "gpu": "RTX 4070 SUPER (12 GB)",
+      "checkpoints": {
+        "best": "runs\\D\\best",
+        "best_ema": "runs\\D\\best_ema",
+        "final": "runs\\D\\final",
+        "final_ema": "runs\\D\\final_ema"
+      },
+      "training": {
+        "seconds_per_step": null,
+        "peak_gpu_mem_gb": null,
+        "best_step": 308,
+        "best_val_loss": 0.10771967950277031,
+        "total_optimizer_steps": 750,
+        "total_epochs": null,
+        "seconds_per_step_sd": null
+      },
+      "metrics": {
+        "by_scale": {},
+        "bootstrap": {
+          "n_test_properties": 3,
+          "by_scale": {}
+        }
+      }
+    },
+    "E": {
+      "label": "DoRA + Canny",
+      "adapter_type": "DoRA",
+      "condition_type": "canny",
+      "train": true,
+      "gpu": "RTX 5060 Ti (16 GB variant)",
+      "checkpoints": {
+        "best": "runs\\E\\best",
+        "best_ema": "runs\\E\\best_ema",
+        "final": "runs\\E\\final",
+        "final_ema": "runs\\E\\final_ema"
+      },
+      "training": {
+        "seconds_per_step": null,
+        "peak_gpu_mem_gb": null,
+        "best_step": 308,
+        "best_val_loss": 0.10771578131243587,
+        "total_optimizer_steps": 750,
+        "total_epochs": null,
+        "seconds_per_step_sd": null
+      },
+      "metrics": {
+        "by_scale": {},
+        "bootstrap": {
+          "n_test_properties": 3,
+          "by_scale": {}
+        }
+      }
+    }
+  },
+  "_known_limitations": {
+    "seconds_per_step": "main-run numbers are GPU-confounded (D on 4070, E on 5060 Ti); Table 7 uses the controlled same-GPU timing block (warmup discarded, mean +/- sd)",
+    "fid_kid": "KID is the primary distributional metric; FID is a sanity check with n_real/n_generated reported per cell (55 real images is small)",
+    "edge_f1": "Chebyshev 2 px tolerance; unit-verified (uniform 1px shift -> F1 1.0)",
+    "lora_export": "prefix-strip fix verified at key resolution; real-weight reload + inference check pending on first checkpoints of D AND E (verify_adapter.py)",
+    "inference_rule": "per-property sign consistency (same sign across the 3 test properties) is the primary inference rule; cluster bootstrap is secondary (only 3 properties -> coarse CI)",
+    "paper_side_todos": [
+      "caption authoring method placeholder must be filled by the author",
+      "per-image licence manifest (licence, author, source URL) not recorded; frames cannot be redistributed until it is",
+      "public repo logging must match local runs_log.jsonl before submission",
+      "tagged release / commit hash / DOI missing",
+      "memorization analysis: use 95th percentile of nearest-training-frame similarity (99th pct of 55 values is unstable) + per-property fractions",
+      "human preference study: specify pairs (e.g. D vs E, D vs B, E vs B), item sampling, same-item-for-all-raters; report per-pair win rates + Fleiss kappa per question",
+      "pre-training contamination: test landmarks likely seen by SDXL during pretraining - state that the comparison is on a pre-training-adjacent domain"
+    ]
+  },
+  "_controlled_timing": {
+    "gpu": "RTX 5060 Ti",
+    "steps": 120,
+    "discard_first_samples": 4,
+    "status": "COMPUTED",
+    "D_seconds_per_step": null,
+    "D_seconds_per_step_sd": null,
+    "E_seconds_per_step": null,
+    "E_seconds_per_step_sd": null,
+    "gpu_info": {
+      "gpu_smi": "NVIDIA GeForce RTX 5060 Ti, 610.88, 16311 MiB",
+      "torch": "2.11.0+cu130"
+    }
+  }
+}

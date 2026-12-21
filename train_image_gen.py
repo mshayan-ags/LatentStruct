@@ -56,7 +56,7 @@ from diffusers import (
 )
 from diffusers.optimization import get_scheduler
 from diffusers.utils import convert_state_dict_to_diffusers
-from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+from peft import LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict
 from torch_ema import ExponentialMovingAverage
 from transformers import CLIPTextModel, CLIPTextModelWithProjection, CLIPTokenizer
 
@@ -70,7 +70,10 @@ except Exception:
     pass
 
 SDXL = "stabilityai/stable-diffusion-xl-base-1.0"
-CONTROLNET = "diffusers/controlnet-canny-sdxl-1.0"
+CONTROLNET = {
+    "canny": "diffusers/controlnet-canny-sdxl-1.0",
+    "depth": "diffusers/controlnet-depth-sdxl-1.0",
+}
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -90,6 +93,8 @@ def parse_args():
                    help="compute = run Canny on the processed image (always aligned). "
                         "file = load precomputed <edges_dir>/<file_name>.pt")
     p.add_argument("--edges_dir", default="edges")
+    p.add_argument("--condition", choices=["canny", "depth"], default="canny",
+                   help="ControlNet condition type: canny (default) or depth")
     p.add_argument("--val_fraction", type=float, default=0.05)
     p.add_argument("--rebuild_cache", action="store_true")
     p.add_argument("--caption_dropout", type=float, default=0.1)
@@ -97,11 +102,18 @@ def parse_args():
     p.add_argument("--rank", type=int, default=16)
     p.add_argument("--lora_dropout", type=float, default=0.0)
     p.add_argument("--use_dora", action="store_true")
+    p.add_argument("--full_finetune", action="store_true",
+                   help="train the whole UNet (no LoRA/DoRA). Saves best/unet/*, "
+                        "disables EMA. Needs a large GPU.")
     p.add_argument("--controlnet_scale", type=float, default=1.0)
     # optimisation
     p.add_argument("--batch_size", type=int, default=1)
     p.add_argument("--grad_accum", type=int, default=None,
                    help="default: cfg['grad_accum_steps'] or 4")
+    p.add_argument("--max_train_steps_cli", type=int, default=None,
+                   help="override training.max_train_steps (optimizer updates)")
+    p.add_argument("--epochs_cli", type=int, default=None,
+                   help="override training.epochs")
     p.add_argument("--lr_scheduler", default="cosine")
     p.add_argument("--lr_warmup_steps", type=int, default=100)
     p.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -136,8 +148,33 @@ def fit_image(img, res, mode, resample):
     return img.crop((left, top, left + res, top + res)), top, left
 
 
+_depth_pipe = None
+DEPTH_MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".depth_model")
+
+
+def make_depth(img_proc, opts):
+    """Return a uint8 [1, res, res] depth map aligned with `img_proc` (already
+    fitted to a res x res square). Uses a local Depth Anything V2 Small model
+    (.depth_model/); predicted_depth is min-max normalized to 0-255."""
+    global _depth_pipe
+    if _depth_pipe is None:
+        from transformers import pipeline
+        _depth_pipe = pipeline("depth-estimation", model=DEPTH_MODEL_DIR,
+                               local_files_only=True)
+    out = _depth_pipe(img_proc)
+    pred = out["predicted_depth"].float().squeeze()
+    mn, mx = pred.min(), pred.max()
+    pred = (pred - mn) / (mx - mn + 1e-6) * 255.0
+    arr = np.asarray(pred.byte().numpy())
+    pil = Image.fromarray(arr).resize((opts.resolution, opts.resolution), Image.BILINEAR)
+    return torch.from_numpy(np.array(pil)).unsqueeze(0)
+
+
 def make_edge(img_proc, opts, file_name, orig_size):
-    """Return a uint8 [1, res, res] Canny map aligned with `img_proc`."""
+    """Return a uint8 [1, res, res] condition map aligned with `img_proc`:
+    Canny edges (condition=canny) or a depth map (condition=depth)."""
+    if opts.condition == "depth":
+        return make_depth(img_proc, opts)
     if opts.edge_source == "compute":
         gray = cv2.cvtColor(np.array(img_proc), cv2.COLOR_RGB2GRAY)
         return torch.from_numpy(cv2.Canny(gray, 100, 200)).unsqueeze(0)
@@ -193,7 +230,7 @@ def build_cache(opts, items, image_dir, cache_path, device):
     res = opts.resolution
     fp = hashlib.md5(
         json.dumps([[i["file_name"], i["caption"]] for i in items]
-                   + [res, opts.resize_mode, opts.edge_source]).encode()
+                   + [res, opts.resize_mode, opts.edge_source, opts.condition]).encode()
     ).hexdigest()
 
     if os.path.exists(cache_path) and not opts.rebuild_cache:
@@ -315,28 +352,41 @@ def predict_noise(unet, controlnet, noisy, timesteps, batch, weight_dtype, devic
 
 
 def save_lora_dir(path, accelerator, unet, ema, trainable, use_ema=False):
-    """Save LoRA in PEFT format + diffusers format (pipe.load_lora_weights)."""
+    """Save trained weights:
+    * LoRA/DoRA runs: PEFT format + diffusers format (pipe.load_lora_weights).
+      On the current peft/diffusers stack, convert_state_dict_to_diffusers()
+      leaves the 'base_model.model.' peft prefix on every key. A standard
+      pipe.load_lora_weights() then fails ('target modules base_model.model.*
+      not found'), so the prefix is stripped here. Verified: after stripping,
+      all LoRA keys attach to a fresh UNet.
+    * full fine-tune runs: the whole UNet under <path>/unet.
+    """
     os.makedirs(path, exist_ok=True)
     unwrapped = accelerator.unwrap_model(unet)
-    if use_ema:
+    if use_ema and ema is not None:
         ema.store(trainable)
         ema.copy_to(trainable)
     try:
-        unwrapped.save_pretrained(path)
-        try:
-            sd = convert_state_dict_to_diffusers(get_peft_model_state_dict(unwrapped))
-            StableDiffusionXLPipeline.save_lora_weights(
-                save_directory=path, unet_lora_layers=sd, safe_serialization=True
-            )
-        except Exception as e:
-            print(f"[warn] diffusers-format LoRA export failed: {e}")
+        if isinstance(unwrapped, PeftModel):
+            unwrapped.save_pretrained(path)
+            try:
+                sd = convert_state_dict_to_diffusers(get_peft_model_state_dict(unwrapped))
+                sd = {k.replace("base_model.model.", ""): v for k, v in sd.items()}
+                StableDiffusionXLPipeline.save_lora_weights(
+                    save_directory=path, unet_lora_layers=sd, safe_serialization=True
+                )
+            except Exception as e:
+                print(f"[warn] diffusers-format LoRA export failed: {e}")
+        else:
+            # full fine-tune: plain UNet2DConditionModel -> <path>/unet/
+            unwrapped.save_pretrained(os.path.join(path, "unet"))
     finally:
-        if use_ema:
+        if use_ema and ema is not None:
             ema.restore(trainable)
 
 
 def save_training_state(out_dir, step, epoch, accelerator, unet, optimizer, lr_scheduler,
-                        ema, trainable, best_val, wait, keep_last):
+                        ema, trainable, best_val, wait, keep_last, best_step=0):
     path = os.path.join(out_dir, f"checkpoint-{step}")
     save_lora_dir(path, accelerator, unet, ema, trainable)
     unwrapped = accelerator.unwrap_model(unet)
@@ -344,11 +394,12 @@ def save_training_state(out_dir, step, epoch, accelerator, unet, optimizer, lr_s
         "lora": {n: p.detach().cpu() for n, p in unwrapped.named_parameters() if p.requires_grad},
         "optimizer": optimizer.state_dict(),
         "lr_scheduler": lr_scheduler.state_dict(),
-        "ema": ema.state_dict(),
         "global_step": step,
         "epoch": epoch,
         "best_val": best_val,
+        "best_step": best_step,
         "wait": wait,
+        "ema": ema.state_dict() if ema is not None else None,
     }
     tmp = os.path.join(path, "state.pt.tmp")
     torch.save(state, tmp)
@@ -386,8 +437,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     accum = opts.grad_accum or cfg.get("grad_accum_steps", 4)
-    max_steps = int(cfg["max_train_steps"])
-    epochs = int(cfg["epochs"])
+    max_steps = int(opts.max_train_steps_cli) if opts.max_train_steps_cli else int(cfg["max_train_steps"])
+    epochs = int(opts.epochs_cli) if opts.epochs_cli else int(cfg["epochs"])
     lr = float(cfg["learning_rate"])
     patience = int(cfg.get("patience", 5))
     if lr < 5e-5:
@@ -414,7 +465,7 @@ def main():
     if isinstance(items, dict) and "samples" in items:
         items = items["samples"]
     cache_path = os.path.join(
-        out_dir, f"cache_r{opts.resolution}_{opts.resize_mode}_{opts.edge_source}.pt")
+        out_dir, f"cache_r{opts.resolution}_{opts.resize_mode}_{opts.edge_source}_{opts.condition}.pt")
     samples, empty = build_cache(opts, items, paths["image_dir"], cache_path, device)
 
     idx = list(range(len(samples)))
@@ -436,22 +487,34 @@ def main():
     unet = UNet2DConditionModel.from_pretrained(SDXL, subfolder="unet", torch_dtype=weight_dtype)
     unet.enable_gradient_checkpointing()  # enable on the base model, before PEFT wrapping
 
-    lora_kwargs = dict(
-        r=opts.rank,
-        lora_alpha=opts.rank,
-        lora_dropout=opts.lora_dropout,
-        target_modules=["to_q", "to_k", "to_v", "to_out.0", "ff.net.0.proj", "ff.net.2"],
-    )
-    if opts.use_dora:
-        lora_kwargs["use_dora"] = True
-    unet = get_peft_model(unet, LoraConfig(**lora_kwargs))
-    for p in unet.parameters():  # base stays bf16, LoRA params train in fp32
-        if p.requires_grad:
-            p.data = p.data.float()
+    if opts.full_finetune:
+        # train the whole UNet; params stay bf16 (loaded dtype) under bf16
+        # autocast so model+grads+8-bit optimizer fit in ~16 GB
+        for p in unet.parameters():
+            p.requires_grad = True
+        if opts.save_ema:
+            print("[note] EMA is disabled for full fine-tune.")
+    else:
+        lora_kwargs = dict(
+            r=opts.rank,
+            lora_alpha=opts.rank,
+            lora_dropout=opts.lora_dropout,
+            target_modules=["to_q", "to_k", "to_v", "to_out.0", "ff.net.0.proj", "ff.net.2"],
+        )
+        if opts.use_dora:
+            lora_kwargs["use_dora"] = True
+        unet = get_peft_model(unet, LoraConfig(**lora_kwargs))
+        for p in unet.parameters():  # base stays bf16, LoRA params train in fp32
+            if p.requires_grad:
+                p.data = p.data.float()
     unet.to(device)
-    unet.print_trainable_parameters()
+    if opts.full_finetune:
+        n_tr = sum(p.numel() for p in unet.parameters() if p.requires_grad)
+        print(f"[full_finetune] trainable params: {n_tr / 1e6:.1f}M (entire UNet)")
+    else:
+        unet.print_trainable_parameters()
 
-    controlnet = ControlNetModel.from_pretrained(CONTROLNET, torch_dtype=weight_dtype)
+    controlnet = ControlNetModel.from_pretrained(CONTROLNET[opts.condition], torch_dtype=weight_dtype)
     controlnet.requires_grad_(False)
     controlnet.eval().to(device)
 
@@ -475,10 +538,11 @@ def main():
         unet, optimizer, train_dl, lr_scheduler)
 
     trainable = [p for p in accelerator.unwrap_model(unet).parameters() if p.requires_grad]
-    ema = ExponentialMovingAverage(trainable, decay=opts.ema_decay, use_num_updates=True)
+    ema = None if opts.full_finetune else ExponentialMovingAverage(
+        trainable, decay=opts.ema_decay, use_num_updates=True)
 
     # ---- resume ------------------------------------------------------------- #
-    global_step, start_epoch, best_val, wait = 0, 0, float("inf"), 0
+    global_step, start_epoch, best_val, wait, best_step = 0, 0, float("inf"), 0, 0
     if opts.resume_from:
         ckpt = find_latest_checkpoint(out_dir) if opts.resume_from == "latest" else opts.resume_from
         state_path = os.path.join(ckpt, "state.pt") if ckpt else None
@@ -490,9 +554,11 @@ def main():
             named[n].data.copy_(v.to(named[n].device))
         optimizer.load_state_dict(state["optimizer"])
         lr_scheduler.load_state_dict(state["lr_scheduler"])
-        ema.load_state_dict(state["ema"])
+        if ema is not None and state.get("ema") is not None:
+            ema.load_state_dict(state["ema"])
         global_step, start_epoch = state["global_step"], state["epoch"]
         best_val, wait = state["best_val"], state["wait"]
+        best_step = state.get("best_step", 0)
         print(f"Resumed from {ckpt}: step {global_step}, epoch {start_epoch}")
 
     # ---- evaluation helpers -------------------------------------------------- #
@@ -570,6 +636,7 @@ def main():
     progress = tqdm(total=max_steps, initial=global_step, disable=not accelerator.is_local_main_process)
     running, last_epoch_loss, bad_streak = [], float("nan"), 0
     stop, interrupted, epoch = False, False, start_epoch
+    t_last, ema_sps, peak_mem_gb = time.time(), 0.0, 0.0
 
     try:
         for epoch in range(start_epoch, epochs):
@@ -617,20 +684,31 @@ def main():
                 epoch_losses.append(loss.detach())
 
                 if accelerator.sync_gradients:
-                    ema.update()
+                    if ema is not None:
+                        ema.update()
                     global_step += 1
                     progress.update(1)
+
+                    now = time.time()
+                    step_secs = now - t_last
+                    t_last = now
+                    ema_sps = step_secs if ema_sps == 0.0 else 0.9 * ema_sps + 0.1 * step_secs
+                    peak_mem_gb = max(peak_mem_gb, torch.cuda.max_memory_allocated() / 1e9)
 
                     if global_step % opts.log_every == 0:
                         avg = torch.stack(running).mean().item()
                         running.clear()
                         cur_lr = lr_scheduler.get_last_lr()[0]
-                        progress.set_postfix(loss=f"{avg:.4f}", lr=f"{cur_lr:.2e}", epoch=epoch + 1)
-                        accelerator.log({"train_loss": avg, "lr": cur_lr}, step=global_step)
+                        progress.set_postfix(loss=f"{avg:.4f}", lr=f"{cur_lr:.2e}",
+                                             s_step=f"{ema_sps:.3f}", epoch=epoch + 1)
+                        accelerator.log({"train_loss": avg, "lr": cur_lr,
+                                         "seconds_per_step": ema_sps,
+                                         "peak_gpu_mem_gb": peak_mem_gb}, step=global_step)
 
                     if opts.checkpointing_steps and global_step % opts.checkpointing_steps == 0:
                         save_training_state(out_dir, global_step, epoch, accelerator, unet, optimizer,
-                                            lr_scheduler, ema, trainable, best_val, wait, opts.keep_last)
+                                            lr_scheduler, ema, trainable, best_val, wait,
+                                            opts.keep_last, best_step=best_step)
                     if opts.validation_steps and global_step % opts.validation_steps == 0:
                         sample_images(global_step)
 
@@ -645,9 +723,9 @@ def main():
 
             if val_loss is not None:  # early stopping / best model use VAL loss, not noisy train loss
                 if val_loss < best_val - 1e-5:
-                    best_val, wait = val_loss, 0
+                    best_val, wait, best_step = val_loss, 0, global_step
                     save_lora_dir(os.path.join(out_dir, "best"), accelerator, unet, ema, trainable)
-                    if opts.save_ema:
+                    if opts.save_ema and ema is not None:
                         save_lora_dir(os.path.join(out_dir, "best_ema"), accelerator, unet, ema,
                                       trainable, use_ema=True)
                 else:
@@ -665,18 +743,22 @@ def main():
 
     # ---- final save ------------------------------------------------------------ #
     save_training_state(out_dir, global_step, epoch, accelerator, unet, optimizer, lr_scheduler,
-                        ema, trainable, best_val, wait, opts.keep_last)
+                        ema, trainable, best_val, wait, opts.keep_last, best_step=best_step)
     final = os.path.join(out_dir, "final")
     save_lora_dir(final, accelerator, unet, ema, trainable)
-    if opts.save_ema:
+    if opts.save_ema and ema is not None:
         save_lora_dir(os.path.join(out_dir, "final_ema"), accelerator, unet, ema, trainable, use_ema=True)
     if not interrupted:
         sample_images(global_step)
 
+    if ema_sps > 0:
+        print(f"[metrics] seconds_per_step {ema_sps:.3f} | peak_gpu_mem_gb {peak_mem_gb:.2f} | best_step {best_step}")
     try:
         final_loss = best_val if np.isfinite(best_val) else last_epoch_loss
         log_training_run("sdxl-flyer-lora", os.path.basename(paths["captions_file"]),
-                         {"loss": float(final_loss), "steps": global_step})
+                         {"loss": float(final_loss), "steps": global_step,
+                          "seconds_per_step": ema_sps, "peak_gpu_mem_gb": peak_mem_gb,
+                          "best_step": best_step})
     except Exception as e:
         print(f"[warn] log_training_run failed: {e}")
 

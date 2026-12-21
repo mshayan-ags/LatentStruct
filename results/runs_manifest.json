@@ -1,0 +1,166 @@
+{
+  "campaign": "LatentStruct manuscript Table 4 / Sections 5.1-5.4 evaluation",
+  "created": "2026-12-21",
+  "protocol": {
+    "adapter_selection": "FINAL-STEP adapter (runs/<R>/final) is exported and reported; validation loss is diagnostic only; early stopping and best-checkpoint selection are DISABLED (patience 999) - resolves Section 3.5 vs 5.1 contradiction for <20 val samples",
+    "budget": "750 optimizer steps = 59 train frames / effective batch 4 = ~15 steps/epoch x 50 epochs; lr 1e-4 cosine, 100-step warmup",
+    "input_sets": {
+      "A": "captions only (no ControlNet, no adapter)",
+      "B": "captions + edge maps (frozen official Canny ControlNet, no adapter)",
+      "C": "captions only (LoRA, conditioning scale 0)",
+      "D": "captions + edge maps (LoRA + ControlNet)",
+      "E": "captions + edge maps (DoRA + ControlNet)"
+    },
+    "scale_sweep": "B, D, E sampled at s in {0.3, 0.5, 0.7, 1.0}; A, C single condition. eval images: 55 test x 4 samples x (4 scales for B/D/E, 1 for A/C)",
+    "inference_rule": "per-property sign consistency across the 3 test properties is PRIMARY; cluster bootstrap (1000 resamples) is a secondary summary (3 properties -> coarse CI)",
+    "fid_kid": "KID primary; FID sanity check; n_real/n_generated recorded per (config, scale) cell"
+  },
+  "environment": {
+    "python": "3.13.13",
+    "torch": "2.11.0+cu130",
+    "diffusers": "0.37.1",
+    "transformers": "5.6.2",
+    "peft": "0.19.1",
+    "accelerate": "1.13.0",
+    "bitsandbytes": "0.49.2",
+    "gpus": [
+      {
+        "index": 0,
+        "name": "NVIDIA GeForce RTX 4070 SUPER",
+        "vram_gb": 12
+      },
+      {
+        "index": 1,
+        "name": "NVIDIA GeForce RTX 5060 Ti",
+        "vram_gb": 16,
+        "note": "16 GB variant used; the 8 GB SKU exists on the market - peak_gpu_mem_gb will show whether DoRA fits 8 GB; paper cites 12 GB 4070 SUPER"
+      },
+      {
+        "note": "main-run seconds/step are NOT cost-comparable across the two cards; Table 7 uses the controlled same-GPU timing block"
+      }
+    ],
+    "base_model": "stabilityai/stable-diffusion-xl-base-1.0",
+    "controlnet": "diffusers/controlnet-canny-sdxl-1.0",
+    "canny_thresholds": [
+      100,
+      200
+    ],
+    "resolution": 512,
+    "seed": 42,
+    "effective_batch": 4
+  },
+  "runs": {
+    "A": {
+      "controlnet": "none",
+      "adapter": "none",
+      "train": false,
+      "gpu": null,
+      "scales": [
+        "none"
+      ],
+      "inputs": "captions only",
+      "notes": "SDXL base baseline"
+    },
+    "B": {
+      "controlnet": "canny",
+      "adapter": "none",
+      "train": false,
+      "gpu": null,
+      "scales": [
+        "0.3",
+        "0.5",
+        "0.7",
+        "1.0"
+      ],
+      "inputs": "captions + edges",
+      "notes": "ControlNet-only baseline"
+    },
+    "C": {
+      "controlnet": "none (s=0)",
+      "adapter": "LoRA",
+      "train": true,
+      "gpu": "TBD",
+      "rank": 16,
+      "scales": [
+        "none"
+      ],
+      "inputs": "captions only",
+      "notes": "LoRA trained with conditioning scale 0; evaluated without ControlNet"
+    },
+    "D": {
+      "controlnet": "canny",
+      "adapter": "LoRA",
+      "train": true,
+      "gpu": "RTX 4070 SUPER (12 GB)",
+      "rank": 16,
+      "scales": [
+        "0.3",
+        "0.5",
+        "0.7",
+        "1.0"
+      ],
+      "inputs": "captions + edges",
+      "notes": "patience 999 (no early stopping)"
+    },
+    "E": {
+      "controlnet": "canny",
+      "adapter": "DoRA",
+      "train": true,
+      "gpu": "RTX 5060 Ti (16 GB)",
+      "rank": 16,
+      "scales": [
+        "0.3",
+        "0.5",
+        "0.7",
+        "1.0"
+      ],
+      "inputs": "captions + edges",
+      "notes": "patience 999 (no early stopping); DoRA magnitude term needs verify_adapter coverage"
+    }
+  },
+  "controlled_timing": {
+    "status": "PENDING",
+    "method": "120 optimizer steps of D and E, sequential on one GPU (RTX 5060 Ti); s_step logged every 5 optimizer steps (log_every=5); the first 4 logged samples (= the first ~20 optimizer steps: warmup/JIT/clock ramp) are discarded; report mean +/- sd; GPU model, driver, torch version recorded by timing_bench.py. NOTE: each logged sample covers 5 steps, so 4 discarded samples = ~20 steps.",
+    "gpu": "RTX 5060 Ti",
+    "note": "controlled cost figure is same-GPU (5060 Ti); the main runs' seconds/step (D on 4070 SUPER, E on 5060 Ti) are NOT cross-card comparable - Table 7 carries a GPU column",
+    "d_seconds_per_step_mean": null,
+    "d_seconds_per_step_sd": null,
+    "e_seconds_per_step_mean": null,
+    "e_seconds_per_step_sd": null
+  },
+  "human_preference_study": {
+    "status": "SPECIFIED (author to confirm)",
+    "items": "one item per test image (55 items); for each item show the s=1.0 sample from seed 0 of each configuration (deterministic: image index i uses seed 0*1000+i*1000+0)",
+    "pairs": [
+      "D vs E",
+      "D vs B",
+      "E vs B"
+    ],
+    "questions_per_item": [
+      "which is more faithful to the supplied edge map?",
+      "which is more visually pleasing?"
+    ],
+    "raters": 3,
+    "same_item_to_all_raters": true,
+    "report": "per-pair win rates and Fleiss' kappa per question; not pooled"
+  },
+  "verification": {
+    "adapter_export": "PASSED for D and E: checkpoint-250 + final/ verified end-to-end (real-weight reload + inference). D: 41.3/41.4 (ckpt250), 47.4/47.3 (final); E (DoRA): 41.3/41.3 (ckpt250), 45.3/45.5 (final) - diffusers-export vs peft paths. Images: verify_{D,E}_{ckpt250,final}.png",
+    "edge_f1": "Chebyshev 2 px tolerance; unit-verified: uniform 1px shift -> F1 1.0, tol 0 -> ~0, far apart -> 0",
+    "e": "PASSED"
+  },
+  "paper_side_todos": [
+    "caption authoring method placeholder: to be stated by the author",
+    "per-image licence manifest (licence, author, source URL) not recorded; frames cannot be redistributed",
+    "public repo trainer must match local runs_log.jsonl logging (seconds_per_step / peak_gpu_mem_gb / best_step) before submission",
+    "tagged release / commit hash / DOI",
+    "paper Section 5.1: change '62 frames for training' to 59",
+    "paper Section 5.1: rewrite validation description (property-level 3 frames, not random 5%)",
+    "paper: state final-step adapter, early stopping + best-checkpoint selection disabled",
+    "paper: 'all configurations share edge maps' -> only B/D/E share edge maps",
+    "paper Table 6: config x scale rows for the s sweep (or separate sweep table/figure)",
+    "paper: elevate pre-training contamination (test landmarks likely in SDXL pretraining) to experimental-design caveat",
+    "paper: memorization analysis - 95th percentile of nearest-training-frame similarity (99th pct of 55 values unstable) + per-property fractions",
+    "paper: human preference study spec - pairs (D vs E, D vs B, E vs B), item sampling, same-item-for-all-raters; per-pair win rates + Fleiss kappa per question"
+  ]
+}
